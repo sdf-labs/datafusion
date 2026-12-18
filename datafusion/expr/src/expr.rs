@@ -20,8 +20,9 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter, Write};
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::expr_fn::binary_expr;
@@ -1446,7 +1447,7 @@ impl Display for WildcardOptions {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug, Default)]
 pub struct PlannedReplaceSelectItem {
     /// The original ast nodes
-    pub items: Vec<ReplaceSelectElement>,
+    pub items: ReplaceSelectElements,
     /// The expression planned from the ast nodes. They will be used when expanding the wildcard.
     pub planned_expressions: Vec<Expr>,
 }
@@ -1454,7 +1455,7 @@ pub struct PlannedReplaceSelectItem {
 impl Display for PlannedReplaceSelectItem {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "REPLACE")?;
-        write!(f, " ({})", display_comma_separated(&self.items))?;
+        write!(f, " ({})", display_comma_separated(self.items()))?;
         Ok(())
     }
 }
@@ -1466,6 +1467,114 @@ impl PlannedReplaceSelectItem {
 
     pub fn expressions(&self) -> &[Expr] {
         &self.planned_expressions
+    }
+}
+
+/// The sqlparser AST nodes of the `REPLACE` items of a wildcard.
+///
+/// This struct cuts the dependency chain on the sqlparser AST: if we inline the
+/// `Vec<ReplaceSelectElement>`, it pulls in the entire sqlparser AST as a part
+/// of [`Expr`], so each crate that clones, compares, hashes, prints, or drops
+/// an [`Expr`] gets its own copy of this code for all types of the sqlparser
+/// AST.
+pub struct ReplaceSelectElements(mem::ManuallyDrop<Vec<ReplaceSelectElement>>);
+
+impl ReplaceSelectElements {
+    pub fn new(items: Vec<ReplaceSelectElement>) -> Self {
+        Self(mem::ManuallyDrop::new(items))
+    }
+
+    pub fn into_inner(self) -> Vec<ReplaceSelectElement> {
+        let mut this = mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is not dropped, so `this.0` is taken only once.
+        unsafe { mem::ManuallyDrop::take(&mut this.0) }
+    }
+
+    #[inline(never)]
+    fn digest(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.as_vec().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn as_vec(&self) -> &Vec<ReplaceSelectElement> {
+        &self.0
+    }
+}
+
+impl Drop for ReplaceSelectElements {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs only once, and nothing uses `self.0` after it.
+        unsafe { mem::ManuallyDrop::drop(&mut self.0) }
+    }
+}
+
+impl Deref for ReplaceSelectElements {
+    type Target = Vec<ReplaceSelectElement>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ReplaceSelectElements {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Default for ReplaceSelectElements {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl From<Vec<ReplaceSelectElement>> for ReplaceSelectElements {
+    fn from(items: Vec<ReplaceSelectElement>) -> Self {
+        Self::new(items)
+    }
+}
+
+impl FromIterator<ReplaceSelectElement> for ReplaceSelectElements {
+    fn from_iter<I: IntoIterator<Item = ReplaceSelectElement>>(iter: I) -> Self {
+        Self::new(iter.into_iter().collect())
+    }
+}
+
+impl Clone for ReplaceSelectElements {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self::new(self.as_vec().clone())
+    }
+}
+
+impl PartialEq for ReplaceSelectElements {
+    #[inline(never)]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_vec() == other.as_vec()
+    }
+}
+
+impl Eq for ReplaceSelectElements {}
+
+impl PartialOrd for ReplaceSelectElements {
+    #[inline(never)]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.as_vec().partial_cmp(other.as_vec())
+    }
+}
+
+impl Hash for ReplaceSelectElements {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.digest());
+    }
+}
+
+impl fmt::Debug for ReplaceSelectElements {
+    #[inline(never)]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_vec(), f)
     }
 }
 
@@ -3957,7 +4066,8 @@ mod test {
                             expr: ast::Expr::Identifier(Ident::from("c1")),
                             column_name: Ident::from("a1"),
                             as_keyword: false
-                        }],
+                        }]
+                        .into(),
                         planned_expressions: vec![]
                     }),
                     None
